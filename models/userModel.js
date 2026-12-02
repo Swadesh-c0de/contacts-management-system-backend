@@ -19,6 +19,14 @@ const userSchema = mongoose.Schema(
             type: String,
             default: null,
         },
+        sessionVersion: {
+            type: Number,
+            default: 0,
+        },
+        contactWriteVersion: {
+            type: Number,
+            default: 0,
+        },
     },
     {
         timestamps: true,

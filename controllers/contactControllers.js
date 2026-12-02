@@ -1,5 +1,6 @@
 import asyncHandler from 'express-async-handler';
 import Contact from '../models/contactModel.js';
+import User from '../models/userModel.js';
 import { validateEmail, validateContactName, validatePhone } from '../utils/validation.js';
 
 //@desc Get all contacts
@@ -43,20 +44,24 @@ const createContact = asyncHandler(async (req, res) => {
         user_id: req.user.id
     }
 
-    const contactExists = await Contact.findOne({
-        user_id: req.user.id,
-        $or: [
-            { email: contactData.email },
-            { phone: contactData.phone }
-        ]
+    await Contact.init();
+    const contact = await Contact.db.transaction(async (session) => {
+        // Write to the owner in the same transaction so creation and account deletion cannot race.
+        const owner = await User.updateOne(
+            { _id: req.user.id },
+            { $inc: { contactWriteVersion: 1 } },
+            { session, timestamps: false }
+        );
+        if (!owner.matchedCount) {
+            return null;
+        }
+        return new Contact(contactData).save({ session });
     });
 
-    if (contactExists) {
-        res.status(400);
-        throw new Error("Contact with this email or phone already exists!");
+    if (!contact) {
+        res.status(401);
+        throw new Error("User is not authorized");
     }
-
-    const contact = await Contact.create(contactData);
     res.status(201).json(contact);
 })
 
@@ -126,29 +131,16 @@ const updateContact = asyncHandler(async (req, res) => {
         throw new Error("Please provide at least one field to update");
     }
 
-    // Check for duplicate contact if email or phone is updated
-    if (newData.email || newData.phone) {
-        const conditions = [];
-        if (newData.email) conditions.push({ email: newData.email });
-        if (newData.phone) conditions.push({ phone: newData.phone });
-
-        const contactExists = await Contact.findOne({
-            user_id: req.user.id,
-            _id: { $ne: req.params.id },
-            $or: conditions
-        });
-
-        if (contactExists) {
-            res.status(400);
-            throw new Error("Contact with this email or phone already exists!");
-        }
-    }
-
-    const updatedContact = await Contact.findByIdAndUpdate(
-        req.params.id,
+    await Contact.init();
+    const updatedContact = await Contact.findOneAndUpdate(
+        { _id: req.params.id, user_id: req.user.id },
         { $set: newData },
-        { new: true }
-    )
+        { returnDocument: 'after' }
+    );
+    if (!updatedContact) {
+        res.status(404);
+        throw new Error("Contact not found");
+    }
     res.status(200).json(updatedContact);
 })
 

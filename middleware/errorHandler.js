@@ -26,15 +26,23 @@ const errorHandler = (err, req, res, next) => {
 
     // Handle MongoDB duplicate key error (code 11000)
     if (err.code === 11000) {
-        const field = Object.keys(err.keyValue || {})[0] || 'field';
+        const fields = err.keyPattern || err.keyValue || {};
+        const message = 'user_id' in fields && ('email' in fields || 'phone' in fields)
+            ? "Contact with this email or phone already exists!"
+            : `Duplicate value entered for ${Object.keys(fields)[0] || 'field'}`;
         return res.status(constants.VALIDATION_ERROR).json({
             title: "Validation Failed",
-            message: `Duplicate value entered for ${field}`,
+            message,
             stackTrace: process.env.NODE_ENV === "production" ? null : err.stack,
         });
     }
 
-    const statusCode = res.statusCode < 400 ? constants.SERVER_ERROR : res.statusCode;
+    const errorStatus = err.status ?? err.statusCode;
+    const statusCode = res.statusCode >= 400
+        ? res.statusCode
+        : Number.isInteger(errorStatus) && errorStatus >= 400 && errorStatus <= 599
+            ? errorStatus
+            : constants.SERVER_ERROR;
     res.status(statusCode);
 
     switch (statusCode) {
@@ -69,7 +77,7 @@ const errorHandler = (err, req, res, next) => {
         case constants.SERVER_ERROR:
         default:
             res.json({
-                title: "Server Error",
+                title: statusCode < 500 ? "Request Failed" : "Server Error",
                 message: err.message || "An unexpected error occurred",
                 stackTrace: process.env.NODE_ENV === "production" ? null : err.stack,
             });

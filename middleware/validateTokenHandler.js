@@ -1,5 +1,6 @@
 import asyncHandler from 'express-async-handler';
 import jwt from 'jsonwebtoken';
+import User from '../models/userModel.js';
 
 const validateToken = asyncHandler(async (req, res, next) => {
     let token;
@@ -16,14 +17,24 @@ const validateToken = asyncHandler(async (req, res, next) => {
         throw new Error("User is not authorized or token is missing");
     }
 
+    let decoded;
     try {
-        const decoded = jwt.verify(token, process.env.ACCESS_TOKEN_SECRET);
-        req.user = decoded.user;
-        next();
+        decoded = jwt.verify(token, process.env.ACCESS_TOKEN_SECRET);
     } catch (err) {
         res.status(401);
         throw new Error("User is not authorized");
     }
+
+    const user = User.base.isObjectIdOrHexString(decoded?.user?.id)
+        ? await User.findById(decoded.user.id).select('sessionVersion')
+        : null;
+    if (!user || (user.sessionVersion ?? 0) !== (decoded.sessionVersion ?? 0)) {
+        res.status(401);
+        throw new Error("User is not authorized");
+    }
+
+    req.user = decoded.user;
+    next();
 })
 
 export default validateToken;

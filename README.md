@@ -69,7 +69,7 @@ flowchart TD
 ## 🚀 Key Features
 
 ### 🔐 Security & Authentication
-- **Dual-Token Authentication**: Short-lived (15m) JWT access tokens paired with long-lived (7d) refresh tokens delivered via HTTP-only cookies.
+- **Dual-Token Authentication**: Short-lived (15m) JWT access tokens paired with refresh tokens delivered via HTTP-only cookies. Each refresh replaces the previous refresh token and keeps the original seven-day expiry. Changing the password revokes both token types and requires a new login.
 - **NoSQL Injection Defense**: Custom recursive sanitization middleware designed for Express 5 that neutralizes MongoDB operators (`$`, `.`) in request payloads.
 - **Tiered Rate Limiting**: Global rate limiting (100 req/15m) alongside strict rate limiting (10 req/15m) for sensitive authentication endpoints.
 - **Security Headers**: Powered by `Helmet` for CSP, HSTS, clickjacking defense, and MIME-type sniffing protection.
@@ -86,6 +86,8 @@ flowchart TD
 - **Centralized Error Dispatcher**: Unified error formatting with dedicated handling for Mongoose `CastError`, `ValidationError`, and duplicate key errors.
 - **Environment Driven**: Fully configurable through standard `.env` variables.
 
+Use MongoDB Atlas, a replica set, or a sharded cluster for transactional contact creation and account deletion. For an existing database, resolve any duplicate email or phone values within the same account before deploying so MongoDB can build both unique indexes. Contact creates and updates wait for those indexes.
+
 ---
 
 ## 🔌 API Reference
@@ -98,7 +100,7 @@ Base URL: `/api`
 | :--- | :--- | :--- | :---: | :---: |
 | `POST` | `/register` | Register a new user account | Public | Strict |
 | `POST` | `/login` | Authenticate user & issue access/refresh tokens | Public | Strict |
-| `POST` | `/refresh` | Issue new access token using refresh cookie | Public | Global |
+| `POST` | `/refresh` | Issue a new access token and replace the refresh cookie | Public | Global |
 | `GET` | `/profile` | Retrieve authenticated user profile | Private | Global |
 | `PUT` | `/profile` | Update username or email | Private | Global |
 | `PUT` | `/change-password` | Change account password | Private | Strict |

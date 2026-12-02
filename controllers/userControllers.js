@@ -3,21 +3,61 @@ import User from '../models/userModel.js';
 import Contact from '../models/contactModel.js';
 import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
+import { randomUUID } from 'node:crypto';
 import { validateEmail, validatePassword } from '../utils/validation.js';
+
+const refreshLifetime = 7 * 24 * 60 * 60;
+
+const signAccessToken = (user) => jwt.sign(
+    {
+        user: { username: user.username, email: user.email, id: user.id },
+        sessionVersion: user.sessionVersion,
+    },
+    process.env.ACCESS_TOKEN_SECRET,
+    { expiresIn: '15m' }
+);
+
+const signRefreshToken = (userId, expiresAt) => jwt.sign(
+    { user: { id: userId }, exp: expiresAt },
+    process.env.REFRESH_TOKEN_SECRET,
+    { jwtid: randomUUID() }
+);
+
+const sessionCookieOptions = () => ({
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+});
+
+const sendSession = (res, accessToken, refreshToken, expiresAt) => {
+    const options = sessionCookieOptions();
+    res.cookie('accessToken', accessToken, { ...options, maxAge: 15 * 60 * 1000 });
+    res.cookie('refreshToken', refreshToken, { ...options, expires: new Date(expiresAt * 1000) });
+    res.status(200).json({ accessToken });
+};
+
+const clearSession = (res) => {
+    const options = sessionCookieOptions();
+    res.clearCookie('accessToken', options);
+    res.clearCookie('refreshToken', options);
+};
 
 //@desc Register the user
 //@route POST /api/users/register
 //@access public
 const registerUser = asyncHandler(async (req, res) => {
-    let { username, email, password } = req.body;
+    const { username, email, password } = req.body ?? {};
     if (!username || !email || !password) {
         res.status(400);
         throw new Error("All fields are mandatory!");
     }
 
-    email = email.toLowerCase();
+    if ([username, email, password].some((field) => typeof field !== 'string')) {
+        res.status(400);
+        throw new Error("Username, email and password must be strings!");
+    }
 
-    if (!validateEmail(email)) {
+    const normalizedEmail = email.toLowerCase();
+    if (!validateEmail(normalizedEmail)) {
         res.status(400);
         throw new Error("Invalid email address format!");
     }
@@ -29,7 +69,7 @@ const registerUser = asyncHandler(async (req, res) => {
         throw new Error(`Password must contain ${errors.join(", ")}`);
     }
 
-    const userAvailable = await User.findOne({ email });
+    const userAvailable = await User.findOne({ email: normalizedEmail });
     if (userAvailable) {
         res.status(400);
         throw new Error("User already registered!");
@@ -39,7 +79,7 @@ const registerUser = asyncHandler(async (req, res) => {
     const hashedPassword = await bcrypt.hash(password, 10);
     const user = await User.create({
         username,
-        email,
+        email: normalizedEmail,
         password: hashedPassword,
     });
 
@@ -55,57 +95,30 @@ const registerUser = asyncHandler(async (req, res) => {
 //@route POST /api/users/login
 //@access public
 const loginUser = asyncHandler(async (req, res) => {
-    let { email, password } = req.body;
-    if (!email || !password) {
+    const { email, password } = req.body ?? {};
+    if (!email || !password || typeof email !== 'string' || typeof password !== 'string') {
         res.status(400);
         throw new Error("All fields are mandatory!");
     }
-    email = email.toLowerCase();
-    const user = await User.findOne({ email });
+    const user = await User.findOne({ email: email.toLowerCase() });
 
-    //compare password with hashed password
-    if (user && (await bcrypt.compare(password, user.password))) {
-        const accessToken = jwt.sign(
-            {
-                user: {
-                    username: user.username,
-                    email: user.email,
-                    id: user.id,
-                },
-            },
-            process.env.ACCESS_TOKEN_SECRET,
-            { expiresIn: '15m' }
-        );
-
-        const refreshToken = jwt.sign(
-            {
-                user: {
-                    id: user.id,
-                },
-            },
-            process.env.REFRESH_TOKEN_SECRET,
-            { expiresIn: '7d' }
-        );
-
-        // Store refresh token in database
-        user.refreshToken = refreshToken;
-        await user.save();
-
-        res.cookie("accessToken", accessToken, {
-            httpOnly: true,
-            secure: process.env.NODE_ENV === 'production',
-            maxAge: 15 * 60 * 1000, // 15 minutes
-        });
-        res.cookie("refreshToken", refreshToken, {
-            httpOnly: true,
-            secure: process.env.NODE_ENV === 'production',
-            maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
-        });
-        res.status(200).json({ accessToken });
-    } else {
+    if (!user || !(await bcrypt.compare(password, user.password))) {
         res.status(401);
         throw new Error("email or password is not valid");
     }
+
+    const expiresAt = Math.floor(Date.now() / 1000) + refreshLifetime;
+    const accessToken = signAccessToken(user);
+    const refreshToken = signRefreshToken(user.id, expiresAt);
+    const result = await User.updateOne(
+        { _id: user.id, password: user.password },
+        { $set: { refreshToken } }
+    );
+    if (!result.matchedCount) {
+        res.status(401);
+        throw new Error("email or password is not valid");
+    }
+    sendSession(res, accessToken, refreshToken, expiresAt);
 })
 
 //@desc Current user info
@@ -173,9 +186,9 @@ const updateProfile = asyncHandler(async (req, res) => {
 //@route PUT /api/users/change-password
 //@access private
 const changePassword = asyncHandler(async (req, res) => {
-    const { currentPassword, newPassword } = req.body;
+    const { currentPassword, newPassword } = req.body ?? {};
 
-    if (!currentPassword || !newPassword) {
+    if (!currentPassword || !newPassword || typeof currentPassword !== 'string' || typeof newPassword !== 'string') {
         res.status(400);
         throw new Error("All fields are mandatory!");
     }
@@ -201,9 +214,19 @@ const changePassword = asyncHandler(async (req, res) => {
 
     // Hash new password
     const hashedNewPassword = await bcrypt.hash(newPassword, 10);
-    user.password = hashedNewPassword;
-    await user.save();
+    const result = await User.updateOne(
+        { _id: user.id, password: user.password },
+        {
+            $set: { password: hashedNewPassword, refreshToken: null },
+            $inc: { sessionVersion: 1 },
+        }
+    );
+    if (!result.matchedCount) {
+        res.status(401);
+        throw new Error("Current password is incorrect");
+    }
 
+    clearSession(res);
     res.status(200).json({ message: "Password changed successfully" });
 });
 
@@ -218,39 +241,29 @@ const refreshAccessToken = asyncHandler(async (req, res) => {
         throw new Error("Refresh token is missing");
     }
 
+    let decoded;
     try {
-        const decoded = jwt.verify(refreshToken, process.env.REFRESH_TOKEN_SECRET);
-        const user = await User.findById(decoded.user.id);
-
-        if (!user || user.refreshToken !== refreshToken) {
-            res.status(401);
-            throw new Error("Invalid or expired refresh token");
-        }
-
-        // Issue new access token
-        const newAccessToken = jwt.sign(
-            {
-                user: {
-                    username: user.username,
-                    email: user.email,
-                    id: user.id,
-                },
-            },
-            process.env.ACCESS_TOKEN_SECRET,
-            { expiresIn: '15m' }
-        );
-
-        res.cookie("accessToken", newAccessToken, {
-            httpOnly: true,
-            secure: process.env.NODE_ENV === 'production',
-            maxAge: 15 * 60 * 1000, // 15 minutes
-        });
-
-        res.status(200).json({ accessToken: newAccessToken });
+        decoded = jwt.verify(refreshToken, process.env.REFRESH_TOKEN_SECRET);
     } catch (err) {
         res.status(401);
         throw new Error("Invalid or expired refresh token");
     }
+    if (!User.base.isObjectIdOrHexString(decoded?.user?.id) || !Number.isInteger(decoded.exp)) {
+        res.status(401);
+        throw new Error("Invalid or expired refresh token");
+    }
+
+    const newRefreshToken = signRefreshToken(decoded.user.id, decoded.exp);
+    const user = await User.findOneAndUpdate(
+        { _id: decoded.user.id, refreshToken },
+        { $set: { refreshToken: newRefreshToken } },
+        { returnDocument: 'after' }
+    );
+    if (!user) {
+        res.status(401);
+        throw new Error("Invalid or expired refresh token");
+    }
+    sendSession(res, signAccessToken(user), newRefreshToken, decoded.exp);
 });
 
 //@desc Logout the user
@@ -263,14 +276,7 @@ const logoutUser = asyncHandler(async (req, res) => {
         await user.save();
     }
 
-    res.clearCookie("accessToken", {
-        httpOnly: true,
-        secure: process.env.NODE_ENV === 'production',
-    });
-    res.clearCookie("refreshToken", {
-        httpOnly: true,
-        secure: process.env.NODE_ENV === 'production',
-    });
+    clearSession(res);
     res.status(200).json({ message: "User logged out" });
 })
 
@@ -278,24 +284,20 @@ const logoutUser = asyncHandler(async (req, res) => {
 //@route DELETE /api/users/profile
 //@access private
 const deleteUser = asyncHandler(async (req, res) => {
-    const user = await User.findById(req.user.id);
-    if (!user) {
+    const userWasDeleted = await User.db.transaction(async (session) => {
+        const result = await User.deleteOne({ _id: req.user.id }, { session });
+        if (!result.deletedCount) {
+            return false;
+        }
+        await Contact.deleteMany({ user_id: req.user.id }, { session });
+        return true;
+    });
+    if (!userWasDeleted) {
         res.status(404);
         throw new Error("User not found");
     }
 
-    await Contact.deleteMany({ user_id: req.user.id });
-
-    await User.findByIdAndDelete(req.user.id);
-
-    res.clearCookie("accessToken", {
-        httpOnly: true,
-        secure: process.env.NODE_ENV === 'production',
-    });
-    res.clearCookie("refreshToken", {
-        httpOnly: true,
-        secure: process.env.NODE_ENV === 'production',
-    });
+    clearSession(res);
 
     res.status(200).json({ message: "User and associated contacts deleted successfully" });
 });

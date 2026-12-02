@@ -25,4 +25,7 @@ const contactSchema = mongoose.Schema(
     }
 );
 
+contactSchema.index({ user_id: 1, email: 1 }, { unique: true });
+contactSchema.index({ user_id: 1, phone: 1 }, { unique: true });
+
 export default mongoose.model("Contact", contactSchema);
